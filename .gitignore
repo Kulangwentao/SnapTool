@@ -16,3 +16,6 @@ bin/
 obj/
 *.user
 *.suo
+
+# 安装包里的程序压缩包（构建时生成）
+installer/payload.zip

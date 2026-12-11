@@ -15,7 +15,20 @@ OCR 用的 PaddleOCR 模型与 ONNX Runtime 随包附带，**完全离线**，�
 
 ![OCR 识别结果](docs/screenshots/02-ocr.png)
 
-## 安装与目录要求
+## 安装（推荐用安装包）
+
+下载 `SnapToolSetup.exe`，双击即可安装：
+
+1. 安装位置可以自己改，默认是 `%LocalAppData%\Programs\SnapTool`（当前用户目录，不需要管理员权限）；
+   点"浏览…"可以选到 `D:\Tools` 这类自定义位置，程序会自己在后面补一层 `SnapTool` 目录。
+2. 三个选项默认都是勾上的：**在桌面创建快捷方式**、**开机自动启动**、**安装完成后立即运行**。
+3. 装完会在"设置 → 应用 → 已安装的应用"里出现 SnapTool，卸载直接在那里点，
+   或者运行安装目录里的 `Uninstall.exe`。卸载不会删除你已经保存的截图。
+
+安装包本身约 17.9 MB，已包含 exe、OCR 模型和运行库，装完不用再下别的东西。
+也支持命令行静默安装：`SnapToolSetup.exe /S /D=D:\Tools\SnapTool`。
+
+## 便携版（免安装）
 
 把整个文件夹拷到任意位置即可（不要只拷 exe），目录里必须有：
 
@@ -99,6 +112,10 @@ SnapTool/
 │  ├─ ImageIO.cs          落盘、临时文件、剪贴板
 │  ├─ Native.cs           Win32 封装
 │  └─ TestHarness.cs      自检（--selftest / --uitest / --ocrtest）
+├─ installer/
+│  ├─ Setup.cs            安装程序（自解压 payload，可选目录/快捷方式/开机启动）
+│  └─ Uninstall.cs        卸载程序（随安装包一起放进安装目录）
+├─ build-installer.ps1    打包安装包 → build\SnapToolSetup.exe
 └─ SnapTool.csproj        VS 工程（可选）
 ```
 
@@ -127,10 +144,14 @@ csc /target:exe /r:System.dll /r:System.Drawing.dll /out:%TEMP%\MakeIcon.exe too
 ```powershell
 .\build.ps1            # 编译到 build\SnapTool.exe
 .\build.ps1 -RunSelfTest   # 编译后跑一次无界面自检
+.\build-installer.ps1      # 再打包出 build\SnapToolSetup.exe（安装包）
 ```
 
 脚本直接用 Visual Studio 2022 自带的 Roslyn 编译器 + .NET Framework 4.8 运行时程序集，
 不需要装 .NET SDK，也不需要目标框架包。换机器时若 VS 装在别的路径，脚本里有候选列表。
+
+安装包同理不依赖 Inno Setup / NSIS：`build-installer.ps1` 把程序文件压成 `payload.zip`，
+用 `/resource` 塞进 `Setup.cs` 编译出的 exe 里，安装时再解压，所以未压缩前只有一个自解压 exe。
 
 ## 运行期依赖（不在仓库里）
 
