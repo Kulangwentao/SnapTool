@@ -143,7 +143,18 @@ namespace SnapTool
             var logBtn = MakeButton("打开日志", dark);
             logBtn.Click += (s, e) =>
             {
-                try { Process.Start("explorer.exe", Log.Dir); }
+                try
+                {
+                    Log.Info("用户从『关于』窗口打开了日志目录");
+                    // 优先选中当天那个文件，用户一眼就能找到
+                    string file = Log.CurrentFile;
+                    if (!string.IsNullOrEmpty(file) && System.IO.File.Exists(file))
+                    {
+                        try { Process.Start("explorer.exe", "/select,\"" + file + "\""); return; }
+                        catch { }
+                    }
+                    Process.Start("explorer.exe", Log.Dir);
+                }
                 catch (Exception ex) { Log.Ex("从关于窗口打开日志目录失败", ex); }
             };
             buttons.Children.Add(logBtn);

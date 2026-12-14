@@ -24,7 +24,7 @@ namespace SnapTool
     /// 特点：
     /// 1. 同步落盘。条目少，同步写最简单，也最不怕崩溃丢日志。
     /// 2. 每条都带「运行时长」和「线程号」，看时间轴就知道是哪个线程卡了。
-    /// 3. 按天分文件 + 单文件 4 MB 上限 + 保留 14 天，不会无限涨。
+    /// 3. 按天分文件 + 单文件 4 MB 上限 + 只保留最近 2 天，不会无限涨。
     /// 4. 启动时写一段环境信息（系统版本、位数、屏幕、DPI、开机自启、运行库是否齐全）。
     /// 5. 启动时检查「上次是否异常退出」，并扫一遍 Windows 事件日志里 SnapTool 的崩溃记录。
     /// 6. 任何写日志的异常都被吞掉，绝不能让日志本身把程序搞挂。
@@ -32,7 +32,7 @@ namespace SnapTool
     internal static class Log
     {
         private const long MaxFileBytes = 4L * 1024 * 1024;   // 单个日志文件上限 4 MB
-        private const int KeepDays = 14;                        // 保留最近 14 天
+        private const int KeepDays = 2;                        // 只保留最近 2 天（今天 + 昨天）
         private const int MaxExceptionChars = 8000;             // 单条异常堆栈截断长度
 
         private static readonly object FileLock = new object();
@@ -53,9 +53,10 @@ namespace SnapTool
             string.Equals(Environment.GetEnvironmentVariable("SNAPTOOL_LOG_DEBUG"), "1", StringComparison.Ordinal);
 
         /// <summary>
-        /// 日志目录：默认就是程序自己所在的目录（便携版放 U 盘、绿色使用都方便，
-        /// 用户一眼就能找到）。只有程序目录不可写时——例如被装到 Program Files 又没有
-        /// 管理员权限——才退回到 %LOCALAPPDATA%\SnapTool，并在日志里注明。
+        /// 日志目录：程序所在目录下的 logs 子目录（便携版放 U 盘、绿色使用都方便，
+        /// 用户一眼就能找到，也不至于把 exe 目录塞满日志文件）。
+        /// 只有程序目录不可写时——例如被装到 Program Files 又没有管理员权限——
+        /// 才退回到 %LOCALAPPDATA%\SnapTool\logs，并在日志里注明。
         /// </summary>
         public static string Dir
         {
@@ -70,11 +71,16 @@ namespace SnapTool
                     try { exeDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'); } catch { }
                 }
 
-                if (!string.IsNullOrEmpty(exeDir) && IsWritable(exeDir))
+                if (!string.IsNullOrEmpty(exeDir))
                 {
-                    _dir = exeDir;
-                    _fallback = false;
-                    return _dir;
+                    string sub = Path.Combine(exeDir, "logs");
+                    try { Directory.CreateDirectory(sub); } catch { }
+                    if (IsWritable(sub))
+                    {
+                        _dir = sub;
+                        _fallback = false;
+                        return _dir;
+                    }
                 }
 
                 string baseDir;
@@ -293,6 +299,8 @@ namespace SnapTool
             CloseStream();
             _seq = 0;
             OpenStream();
+            // 跨天时顺手清一次旧日志（程序常驻好几天也能自动瘦身）
+            if (_stream != null) { try { Cleanup(); } catch { } }
         }
 
         private static void OpenStream()
@@ -463,7 +471,8 @@ namespace SnapTool
         {
             try
             {
-                DateTime limit = DateTime.Now.AddDays(-KeepDays);
+                // 只保留今天和昨天两天的日志，再往前的直接删掉
+                DateTime limit = DateTime.Today.AddDays(-(KeepDays - 1));
                 foreach (string f in Directory.GetFiles(Dir, "SnapTool-*.log"))
                 {
                     try { if (File.GetLastWriteTime(f) < limit) File.Delete(f); } catch { }

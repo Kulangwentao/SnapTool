@@ -187,34 +187,13 @@ namespace SnapTool
                 catch (Exception ex) { Log.Ex("打开截图目录失败", ex); }
             });
 
-            // 排查卡顿/自动退出时，用户只要点这里就能把日志目录打开，方便打包发出来
-            menu.Items.Add("查看运行日志", null, (s, e) => OpenLogFolder());
-
+            // 运行日志的入口只保留在「关于」窗口里（打开日志按钮），托盘不再重复放
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add("关于 SnapTool（v" + AppInfo.Version + "）", null, (s, e) => ShowAbout());
             menu.Items.Add("退出", null, (s, e) => Shutdown());
 
             _tray.ContextMenuStrip = menu;
             _tray.DoubleClick += (s, e) => StartCapture(false);
-        }
-
-        /// <summary>打开日志目录，方便用户取出日志发来分析。</summary>
-        private void OpenLogFolder()
-        {
-            try
-            {
-                Log.Info("用户从托盘打开了日志目录");
-                // 先选中今天的日志文件，用户一眼就能找到
-                string file = Log.CurrentFile;
-                if (!string.IsNullOrEmpty(file) && System.IO.File.Exists(file))
-                    Process.Start("explorer.exe", "/select,\"" + file + "\"");
-                else
-                    Process.Start("explorer.exe", Log.Dir);
-            }
-            catch (Exception ex)
-            {
-                Log.Ex("打开日志目录失败", ex);
-            }
         }
 
         /// <summary>弹出「关于」窗口，显示版本号等信息（单实例，重复点只激活已有窗口）。</summary>
