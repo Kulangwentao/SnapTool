@@ -52,12 +52,31 @@ namespace SnapTool
         public static readonly bool DebugEnabled =
             string.Equals(Environment.GetEnvironmentVariable("SNAPTOOL_LOG_DEBUG"), "1", StringComparison.Ordinal);
 
-        /// <summary>日志目录：%LOCALAPPDATA%\SnapTool\logs（装在 Program Files 也能写）。</summary>
+        /// <summary>
+        /// 日志目录：默认就是程序自己所在的目录（便携版放 U 盘、绿色使用都方便，
+        /// 用户一眼就能找到）。只有程序目录不可写时——例如被装到 Program Files 又没有
+        /// 管理员权限——才退回到 %LOCALAPPDATA%\SnapTool，并在日志里注明。
+        /// </summary>
         public static string Dir
         {
             get
             {
                 if (_dir != null) return _dir;
+
+                string exeDir = null;
+                try { exeDir = Path.GetDirectoryName(Process.GetCurrentProcess().MainModule.FileName); } catch { }
+                if (string.IsNullOrEmpty(exeDir))
+                {
+                    try { exeDir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\'); } catch { }
+                }
+
+                if (!string.IsNullOrEmpty(exeDir) && IsWritable(exeDir))
+                {
+                    _dir = exeDir;
+                    _fallback = false;
+                    return _dir;
+                }
+
                 string baseDir;
                 try
                 {
@@ -69,9 +88,30 @@ namespace SnapTool
                     baseDir = Path.Combine(Path.GetTempPath(), "SnapTool");
                 }
                 _dir = Path.Combine(baseDir, "logs");
+                _fallback = true;
                 try { Directory.CreateDirectory(_dir); } catch { }
                 return _dir;
             }
+        }
+
+        private static bool _fallback;
+
+        /// <summary>日志是不是被迫放到了用户目录（程序目录不可写时为 true）。</summary>
+        public static bool IsFallbackDir { get { var d = Dir; return _fallback; } }
+
+        /// <summary>试着往目录里写个临时文件，判断能不能落日志。</summary>
+        private static bool IsWritable(string dir)
+        {
+            try
+            {
+                string probe = Path.Combine(dir, ".snaptool-write-test");
+                using (var fs = new FileStream(probe, FileMode.Create, FileAccess.Write, FileShare.None, 1, FileOptions.DeleteOnClose))
+                {
+                    fs.WriteByte(0);
+                }
+                return true;
+            }
+            catch { return false; }
         }
 
         /// <summary>当前正在写的日志文件完整路径（可能为 null，表示还没写过）。</summary>
@@ -96,6 +136,8 @@ namespace SnapTool
 
             Info("=============== SnapTool 启动 ===============");
             Info("启动方式: " + (reason ?? "未知"));
+            if (IsFallbackDir)
+                Warn("程序目录不可写，日志改存到: " + Dir);
             WriteEnvironment();
             Info("日志文件: " + CurrentFile);
         }

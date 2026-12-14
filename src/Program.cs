@@ -15,19 +15,32 @@ namespace SnapTool
             bool selfTest = false;
             bool uiTest = false;
             bool ocrTest = false;
+            bool aboutPreview = false;
             foreach (var a in args)
             {
                 if (string.Equals(a, "--selftest", StringComparison.OrdinalIgnoreCase)) selfTest = true;
                 if (string.Equals(a, "--uitest", StringComparison.OrdinalIgnoreCase)) uiTest = true;
                 if (string.Equals(a, "--ocrtest", StringComparison.OrdinalIgnoreCase)) ocrTest = true;
+                if (string.Equals(a, "--about", StringComparison.OrdinalIgnoreCase)) aboutPreview = true;
             }
 
             // 日志要在最前面初始化：之后任何一步出问题（含启动阶段崩溃）都能留下痕迹。
-            // 日志目录固定为 %LOCALAPPDATA%\SnapTool\logs，不受安装位置影响。
+            // 日志默认就写在程序自己所在的目录（不在程序目录不可写时才退回 %LOCALAPPDATA%\SnapTool\logs）。
             Log.Init(ocrTest ? "命令行自检 --ocrtest"
                    : selfTest ? "命令行自检 --selftest"
                    : uiTest ? "界面自检 --uitest"
+                   : aboutPreview ? "预览关于窗口 --about"
                    : "正常启动（" + (args.Length == 0 ? "无参数" : string.Join(" ", args)) + "）");
+
+            // --about：只弹「关于」窗口，用于验证版本号显示，不装托盘、不装钩子
+            if (aboutPreview)
+            {
+                var previewApp = new Application { ShutdownMode = ShutdownMode.OnMainWindowClose };
+                previewApp.Startup += (s, e) => AboutWindow.ShowAbout();
+                previewApp.Run();
+                Log.Shutdown("关于窗口预览结束");
+                return;
+            }
 
             if (ocrTest)
             {

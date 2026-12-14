@@ -191,6 +191,7 @@ namespace SnapTool
             menu.Items.Add("查看运行日志", null, (s, e) => OpenLogFolder());
 
             menu.Items.Add(new WinForms.ToolStripSeparator());
+            menu.Items.Add("关于 SnapTool（v" + AppInfo.Version + "）", null, (s, e) => ShowAbout());
             menu.Items.Add("退出", null, (s, e) => Shutdown());
 
             _tray.ContextMenuStrip = menu;
@@ -213,6 +214,20 @@ namespace SnapTool
             catch (Exception ex)
             {
                 Log.Ex("打开日志目录失败", ex);
+            }
+        }
+
+        /// <summary>弹出「关于」窗口，显示版本号等信息（单实例，重复点只激活已有窗口）。</summary>
+        private void ShowAbout()
+        {
+            try
+            {
+                Log.Info("用户从托盘打开了关于窗口（v" + AppInfo.Version + "）");
+                AboutWindow.ShowAbout();
+            }
+            catch (Exception ex)
+            {
+                Log.Ex("打开关于窗口失败", ex);
             }
         }
 
