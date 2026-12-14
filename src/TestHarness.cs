@@ -197,7 +197,7 @@ namespace SnapTool
             catch (Exception ex)
             {
                 Report(sb, "result: FAIL " + ex);
-                Program.Log(ex);
+                Program.LogException(ex);
             }
             finally
             {

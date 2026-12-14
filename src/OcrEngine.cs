@@ -103,9 +103,17 @@ namespace SnapTool
             {
                 lock (Sync)
                 {
+                    // 先把纯文件层面的体检做完，再碰 ONNX Runtime：
+                    // 只拷了 exe 时，JIT 一解析到 OnnxRuntime 就抛异常，连 try/catch 都进不去
+                    CheckPrerequisites();
                     EnsureLoaded();
+
+                    long loadMs = sw.ElapsedMilliseconds;
                     var boxes = Detect(bmp);
+                    long detMs = sw.ElapsedMilliseconds - loadMs;
                     if (boxes.Count > 0) RecognizeBoxes(bmp, boxes, outcome);
+                    Log.Debug(string.Format("OCR 分段耗时: 加载={0}ms 检测={1}ms({2} 框) 识别={3}ms",
+                        loadMs, detMs, boxes.Count, sw.ElapsedMilliseconds - loadMs - detMs));
                     _lastUse = DateTime.UtcNow;
                 }
             }
@@ -127,16 +135,67 @@ namespace SnapTool
                 _det = null;
                 _rec = null;
                 _chars = null;
+                Log.Debug("OCR 会话空闲，已释放内存");
                 MemoryTrim.Schedule(800);
             }
         }
 
         // ---------- 会话 ----------
 
+        /// <summary>
+        /// 纯文件层面的前置体检：只查文件在不在，不引用任何 ONNX Runtime 类型。
+        /// 这么做是为了让“换电脑拷过去用”时能给出中文的、可操作的提示。
+        /// </summary>
+        private static void CheckPrerequisites()
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+
+            // 1. ONNX Runtime 的托管包装 + 原生 dll，必须和 exe 同目录（build.ps1 会把 lib 下的 dll 平铺过去）
+            var missing = new List<string>();
+            foreach (string f in new[] { "Microsoft.ML.OnnxRuntime.dll", "onnxruntime.dll" })
+                if (!File.Exists(Path.Combine(baseDir, f))) missing.Add(f);
+            if (missing.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    "缺少 OCR 运行库：" + string.Join("、", missing) +
+                    "。请把 lib 目录里的 6 个 dll 和 SnapTool.exe 放在同一个文件夹（不能只拷 exe 一个文件）。");
+            }
+
+            // 2. VC++ 2015-2022 运行库：程序目录自带（app-local）或系统已装都算通过
+            var vcMissing = new List<string>();
+            foreach (string f in new[] { "vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll" })
+            {
+                if (!File.Exists(Path.Combine(baseDir, f)) &&
+                    !File.Exists(Path.Combine(Environment.SystemDirectory, f))) vcMissing.Add(f);
+            }
+            if (vcMissing.Count > 0)
+            {
+                throw new InvalidOperationException(
+                    "缺少 Visual C++ 运行库：" + string.Join("、", vcMissing) +
+                    "。解决办法二选一：① 把 SnapTool 目录里的这三个 dll 一起拷过来（本版本已自带）；" +
+                    "② 安装“Microsoft Visual C++ 2015-2022 Redistributable (x64)”。");
+            }
+        }
+
         private static void EnsureLoaded()
         {
             if (_det != null && _rec != null && _chars != null) return;
 
+            var sw = System.Diagnostics.Stopwatch.StartNew();
+            try
+            {
+                LoadCore();
+                Log.Info("OCR 引擎初始化完成，耗时 " + sw.ElapsedMilliseconds + " ms（模型目录 " + ModelDir + "）");
+            }
+            catch (Exception ex)
+            {
+                Log.Ex("OCR 引擎初始化失败（耗时 " + sw.ElapsedMilliseconds + " ms）", ex);
+                throw new InvalidOperationException(ExplainLoadFailure(ex), ex);
+            }
+        }
+
+        private static void LoadCore()
+        {
             string dir = ModelDir;
             var options = new SessionOptions
             {
@@ -145,14 +204,75 @@ namespace SnapTool
                 InterOpNumThreads = 1
             };
 
+            var sw = System.Diagnostics.Stopwatch.StartNew();
             _det = new InferenceSession(Path.Combine(dir, "det.onnx"), options);
+            long detMs = sw.ElapsedMilliseconds;
+            sw.Restart();
             _rec = new InferenceSession(Path.Combine(dir, "rec.onnx"), options);
+            Log.Debug("加载模型: det=" + detMs + " ms, rec=" + sw.ElapsedMilliseconds + " ms");
 
             foreach (var name in _det.InputMetadata.Keys) { _detInputName = name; break; }
             foreach (var name in _rec.InputMetadata.Keys) { _recInputName = name; break; }
 
             _chars = File.ReadAllLines(Path.Combine(dir, "ppocr_keys_v1.txt"), Encoding.UTF8);
             _lastUse = DateTime.UtcNow;
+        }
+
+        /// <summary>把加载失败的原因翻译成"缺什么、怎么补"的中文说明。</summary>
+        private static string ExplainLoadFailure(Exception ex)
+        {
+            string baseDir = AppDomain.CurrentDomain.BaseDirectory;
+
+            // 1. 托管包装 dll 与原生 dll 是否在 exe 旁边
+            var missing = new List<string>();
+            foreach (string f in new[] { "Microsoft.ML.OnnxRuntime.dll", "onnxruntime.dll" })
+                if (!File.Exists(Path.Combine(baseDir, f))) missing.Add(f);
+            if (missing.Count > 0)
+            {
+                return "缺少 OCR 运行库：" + string.Join("、", missing) +
+                       "。请把 lib 目录里的 6 个 dll 和 SnapTool.exe 放在同一个文件夹里（不能只拷 exe 一个文件）。";
+            }
+
+            // 2. 逐层往下找最内层的异常，判断具体是哪种情况
+            string detail = "";
+            var cur = ex;
+            for (int i = 0; i < 8 && cur != null; i++)
+            {
+                detail = cur.Message;
+                if (cur.InnerException == null) break;
+                cur = cur.InnerException;
+            }
+            string all = (ex.ToString() + " " + detail).ToLowerInvariant();
+
+            if (all.Contains("vcruntime140") || all.Contains("msvcp140") || all.Contains("ucrtbase"))
+            {
+                return "缺少 Visual C++ 运行库（vcruntime140.dll / msvcp140.dll）。" +
+                       "解决办法二选一：① 把这三个 dll（vcruntime140.dll、vcruntime140_1.dll、msvcp140.dll）" +
+                       "复制到 SnapTool.exe 同目录；② 安装“Microsoft Visual C++ 2015-2022 Redistributable (x64)”。" +
+                       " 原始错误：" + detail;
+            }
+            if (all.Contains("0x8007000b") || ex.ToString().Contains("BadImageFormatException"))
+            {
+                return "OCR 运行库位数与系统不匹配。请使用 64 位版本的 onnxruntime.dll，并确认系统是 64 位 Windows。" +
+                       " 原始错误：" + detail;
+            }
+            if (all.Contains("不是有效的 win32 应用程序") || all.Contains("not a valid win32 application"))
+            {
+                return "onnxruntime.dll 无法被加载（可能文件损坏或被其他程序替换）。请重新解压一份完整的 lib 目录。" +
+                       " 原始错误：" + detail;
+            }
+            if (detail.Contains("onnx") && (detail.Contains("protobuf") || detail.Contains("模型")))
+            {
+                return "OCR 模型文件无法解析，可能 models 目录里的文件不完整。" +
+                       " 请确认 det.onnx（4.7 MB）、rec.onnx（10.9 MB）、ppocr_keys_v1.txt（6623 行）都在。 原始错误：" + detail;
+            }
+            if (all.Contains("access") && all.Contains("denied"))
+            {
+                return "读取 OCR 模型或运行库时被拒绝访问。请把 SnapTool 整个文件夹放到本地磁盘（不要放在只读目录或网络盘）。" +
+                       " 原始错误：" + detail;
+            }
+            return "OCR 引擎初始化失败：" + detail +
+                   "。详细堆栈已写入运行日志（托盘菜单 → 查看运行日志），可据此排查。";
         }
 
         // ---------- 图像工具 ----------

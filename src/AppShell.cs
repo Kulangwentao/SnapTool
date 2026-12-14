@@ -20,40 +20,115 @@ namespace SnapTool
         private bool _captureForOcr;   // 本次框选是给 OCR 用的
         private IntPtr _iconHandle = IntPtr.Zero;
         private DispatcherTimer _watchdog;
+        private volatile bool _disposed;
 
         public void Start()
         {
             try { ImageIO.CleanupTemp(TimeSpan.FromHours(6)); } catch { }
 
             CreateTray();
+            Log.Info("托盘图标已创建");
+
             _hook = new MouseHook();
             _hook.CtrlRightClick += OnCtrlRightClick;
             _hook.MouseButtonDown += OnGlobalMouseButtonDown;
             _hook.EscapePressed += OnGlobalEscape;
             _hook.Install();
+            Log.Info("全局钩子已安装");
+
+            Log.Info("开机自启: " + (StartupManager.IsEnabled ? "已开启" : "未开启"));
 
             StartWatchdog();
+            Log.Info("看门狗已启动（20 秒心跳 + 后台 5 秒探活）");
         }
 
         /// <summary>
         /// 定时给钩子线程发心跳：万一是被系统静默卸掉的，
         /// 钩子线程会自己重新装回来（见 MouseHook.HealthCheck）。
+        ///
+        /// 顺便干两件排查用的活：
+        /// 1) 用 DispatcherTimer 的“实际间隔”测 UI 线程有没有被卡住——卡住时回调会被推迟，偏差就是卡顿时长；
+        /// 2) 后台线程每 5 秒戳一次 UI 线程，超过 3 秒没响应就记一条日志，用来抓死锁。
         /// </summary>
         private void StartWatchdog()
         {
+            var expected = DateTime.UtcNow.AddSeconds(20);
+
             _watchdog = new DispatcherTimer { Interval = TimeSpan.FromSeconds(20) };
             _watchdog.Tick += (s, e) =>
             {
+                // ① UI 线程卡顿检测：正常情况偏差只有几十毫秒
+                var now = DateTime.UtcNow;
+                double driftMs = (now - expected).TotalMilliseconds;
+                if (driftMs > 1200)
+                    Log.Warn(string.Format("UI 线程被卡住约 {0:F0} ms（看门狗心跳延迟）", driftMs));
+                expected = now.AddSeconds(20);
+
                 var hook = _hook;
                 if (hook != null)
                 {
-                    try { hook.Ping(); } catch { }
+                    try { hook.Ping(); } catch (Exception ex) { Log.Ex("钩子心跳失败", ex); }
                 }
 
                 // OCR 模型用完 90 秒没人再识别就释放，别一直占着内存
                 try { OcrEngine.TryReleaseIdle(TimeSpan.FromSeconds(90)); } catch { }
+
+                Log.Debug("看门狗心跳");
             };
             _watchdog.Start();
+
+            StartUiProbe();
+        }
+
+        /// <summary>后台线程探测 UI 线程是否还有响应，专门抓“界面卡死不回来”的情况。</summary>
+        private void StartUiProbe()
+        {
+            var worker = new Thread(() =>
+            {
+                bool reported = false;
+                while (!_disposed)
+                {
+                    try
+                    {
+                        Thread.Sleep(5000);
+                        if (_disposed) break;
+
+                        var app = Application.Current;
+                        if (app == null) break;
+
+                        var sw = Stopwatch.StartNew();
+                        var op = app.Dispatcher.InvokeAsync(new Action(() => { }));
+                        // 注意：DispatcherOperation.Wait 返回的是状态枚举，不是 bool
+                        var status = op.Wait(TimeSpan.FromSeconds(3));
+                        bool ok = status == DispatcherOperationStatus.Completed;
+                        sw.Stop();
+
+                        if (!ok)
+                        {
+                            if (!reported)
+                            {
+                                Log.Warn("UI 线程超过 3 秒无响应（可能死锁），已持续探测中");
+                                reported = true;
+                            }
+                        }
+                        else
+                        {
+                            if (reported) Log.Info("UI 线程已恢复响应");
+                            reported = false;
+                            if (sw.ElapsedMilliseconds > 800)
+                                Log.Warn("UI 线程响应缓慢: " + sw.ElapsedMilliseconds + " ms");
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Debug("UI 探测线程异常: " + ex.Message);
+                        try { Thread.Sleep(5000); } catch { }
+                    }
+                }
+            });
+            worker.IsBackground = true;
+            worker.Name = "SnapTool.UiProbe";
+            worker.Start();
         }
 
         // 面板不抢焦点，所以由全局钩子负责“点外面 / 按 Esc”关闭
@@ -93,21 +168,52 @@ namespace SnapTool
             };
             autoStart.CheckedChanged += (s, e) =>
             {
-                try { StartupManager.SetEnabled(autoStart.Checked); }
-                catch (Exception ex) { WinForms.MessageBox.Show("设置开机启动失败：" + ex.Message); }
+                try
+                {
+                    StartupManager.SetEnabled(autoStart.Checked);
+                    Log.Info("开机自启已" + (autoStart.Checked ? "开启" : "关闭"));
+                }
+                catch (Exception ex)
+                {
+                    Log.Ex("设置开机启动失败", ex);
+                    WinForms.MessageBox.Show("设置开机启动失败：" + ex.Message);
+                }
             };
             menu.Items.Add(autoStart);
 
             menu.Items.Add("打开截图目录", null, (s, e) =>
             {
-                try { Process.Start("explorer.exe", ImageIO.DefaultFolder); } catch { }
+                try { Process.Start("explorer.exe", ImageIO.DefaultFolder); }
+                catch (Exception ex) { Log.Ex("打开截图目录失败", ex); }
             });
+
+            // 排查卡顿/自动退出时，用户只要点这里就能把日志目录打开，方便打包发出来
+            menu.Items.Add("查看运行日志", null, (s, e) => OpenLogFolder());
 
             menu.Items.Add(new WinForms.ToolStripSeparator());
             menu.Items.Add("退出", null, (s, e) => Shutdown());
 
             _tray.ContextMenuStrip = menu;
             _tray.DoubleClick += (s, e) => StartCapture(false);
+        }
+
+        /// <summary>打开日志目录，方便用户取出日志发来分析。</summary>
+        private void OpenLogFolder()
+        {
+            try
+            {
+                Log.Info("用户从托盘打开了日志目录");
+                // 先选中今天的日志文件，用户一眼就能找到
+                string file = Log.CurrentFile;
+                if (!string.IsNullOrEmpty(file) && System.IO.File.Exists(file))
+                    Process.Start("explorer.exe", "/select,\"" + file + "\"");
+                else
+                    Process.Start("explorer.exe", Log.Dir);
+            }
+            catch (Exception ex)
+            {
+                Log.Ex("打开日志目录失败", ex);
+            }
         }
 
         /// <summary>
@@ -149,7 +255,12 @@ namespace SnapTool
 
         private void OnCtrlRightClick()
         {
-            if (_busy) return;
+            if (_busy)
+            {
+                Log.Debug("Ctrl+右键：正在处理上一次操作，忽略");
+                return;
+            }
+            Log.Debug("Ctrl+右键：弹出功能菜单");
             FunctionMenuWindow.ShowAtCursor(() => StartCapture(false), () => StartCapture(true));
         }
 
@@ -160,6 +271,8 @@ namespace SnapTool
             _busy = true;
             _captureForOcr = forOcr;
             if (_hook != null) _hook.IsEnabled = false;
+
+            Log.Info((forOcr ? "开始 OCR 框选" : "开始截图框选"));
 
             // 等菜单窗口真正从屏幕上消失，再抓屏，否则会把菜单自己也截进去
             var timer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(180) };
@@ -175,6 +288,7 @@ namespace SnapTool
                 }
                 catch (Exception ex)
                 {
+                    Log.Ex("启动抓屏失败", ex);
                     OnCaptureCancelled();
                     MessageBox.Show("截图失败：" + ex.Message, "SnapTool");
                 }
@@ -188,6 +302,9 @@ namespace SnapTool
             if (_hook != null) _hook.IsEnabled = true;
             _capture = null;
 
+            Log.Info(string.Format("框选完成: 图像 {0}x{1}，屏幕位置 {2:F0},{3:F0}",
+                image.PixelWidth, image.PixelHeight, screenRect.X, screenRect.Y));
+
             if (_captureForOcr)
             {
                 _captureForOcr = false;
@@ -195,10 +312,18 @@ namespace SnapTool
                 return;
             }
 
-            var pin = new PinWindow(image, screenRect);
-            pin.Closed += (s, e) => MemoryTrim.Schedule();
-            pin.Show();
-            pin.Activate();
+            try
+            {
+                var pin = new PinWindow(image, screenRect);
+                pin.Closed += (s, e) => MemoryTrim.Schedule();
+                pin.Show();
+                pin.Activate();
+                Log.Info("贴图窗口已打开");
+            }
+            catch (Exception ex)
+            {
+                Log.Fatal("打开贴图窗口失败", ex);
+            }
         }
 
         /// <summary>
@@ -207,10 +332,21 @@ namespace SnapTool
         /// </summary>
         private void StartOcr(System.Windows.Media.Imaging.BitmapSource image)
         {
-            var win = OcrResultWindow.GetOrCreate();
-            win.SetPending("正在识别…");
-            win.Show();
-            win.BringToFront();
+            try
+            {
+                var win = OcrResultWindow.GetOrCreate();
+                win.SetPending("正在识别…");
+                win.Show();
+                win.BringToFront();
+            }
+            catch (Exception ex)
+            {
+                Log.Fatal("打开 OCR 结果窗口失败", ex);
+                return;
+            }
+
+            Log.Info("OCR 开始（后台线程）");
+            var watch = Stopwatch.StartNew();
 
             System.Threading.Tasks.Task.Run(() =>
             {
@@ -223,23 +359,37 @@ namespace SnapTool
                 catch (Exception ex)
                 {
                     error = ex.Message;
-                    Program.Log(ex);
+                    Log.Ex("OCR 识别失败（耗时 " + watch.ElapsedMilliseconds + " ms）", ex);
                 }
 
+                long elapsed = watch.ElapsedMilliseconds;
+                if (outcome != null)
+                    Log.Info(string.Format("OCR 完成: {0} 行，耗时 {1} ms（引擎内 {2} ms）",
+                        outcome.Lines.Count, elapsed, outcome.ElapsedMs));
+
                 var dispatcher = Application.Current.Dispatcher;
+                if (dispatcher == null) return;
                 dispatcher.BeginInvoke(new Action(() =>
                 {
-                    var w = OcrResultWindow.GetOrCreate();
-                    if (outcome != null) w.SetResult(outcome);
-                    else w.SetError("识别失败：" + (error ?? "未知错误"));
-                    w.BringToFront();
-                    MemoryTrim.Schedule();
+                    try
+                    {
+                        var w = OcrResultWindow.GetOrCreate();
+                        if (outcome != null) w.SetResult(outcome);
+                        else w.SetError("识别失败：" + (error ?? "未知错误"));
+                        w.BringToFront();
+                        MemoryTrim.Schedule();
+                    }
+                    catch (Exception ex)
+                    {
+                        Log.Fatal("回填 OCR 结果失败", ex);
+                    }
                 }));
             });
         }
 
         private void OnCaptureCancelled()
         {
+            Log.Info("框选已取消");
             _busy = false;
             _captureForOcr = false;
             if (_hook != null) _hook.IsEnabled = true;
@@ -249,16 +399,19 @@ namespace SnapTool
 
         private void Shutdown()
         {
+            Log.Info("用户从托盘菜单选择退出");
             Dispose();
             Application.Current.Shutdown();
         }
 
         public void Dispose()
         {
+            _disposed = true;
             if (_hook != null)
             {
                 _hook.Dispose();
                 _hook = null;
+                Log.Info("全局钩子已卸载");
             }
             if (_tray != null)
             {
@@ -310,8 +463,12 @@ namespace SnapTool
                 GC.Collect();
                 using (var p = Process.GetCurrentProcess())
                     EmptyWorkingSet(p.Handle);
+                Log.Resource("内存回收后");
             }
-            catch { }
+            catch (Exception ex)
+            {
+                Log.Debug("内存回收失败: " + ex.Message);
+            }
         }
     }
 

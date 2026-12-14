@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Windows;
+using LogClass = SnapTool.Log;
 using System.Windows.Threading;
 
 namespace SnapTool
@@ -164,16 +165,10 @@ namespace SnapTool
             Interlocked.Exchange(ref _lastEventTicks, Environment.TickCount);
         }
 
+        /// <summary>钩子相关事件统一写到主日志，方便和卡顿/退出记录排在一条时间轴上。</summary>
         private static void Log(string text)
         {
-            try
-            {
-                string dir = System.IO.Path.Combine(System.IO.Path.GetTempPath(), "SnapTool");
-                System.IO.Directory.CreateDirectory(dir);
-                System.IO.File.AppendAllText(System.IO.Path.Combine(dir, "hook.log"),
-                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " " + text + "\r\n");
-            }
-            catch { }
+            LogClass.Warn("钩子: " + text);
         }
 
         // ---------- 回调 ----------

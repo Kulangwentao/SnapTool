@@ -85,9 +85,31 @@ lib\      → onnxruntime.dll 等 6 个运行库
 
 ## 其它
 
-- 右键托盘图标：截图、OCR 识别文字、开机自动启动（写 HKCU 的 Run 项）、打开截图目录、退出。
+- 右键托盘图标：截图、OCR 识别文字、开机自动启动（写 HKCU 的 Run 项）、打开截图目录、**查看运行日志**、退出。
 - 关闭程序请用托盘菜单里的"退出"，直接结束进程也可以。
 - 若 Ctrl+右键 突然没反应（低级钩子被系统静默卸掉），程序每 20 秒自检一次会自动重装，无需重启。
+
+## 运行日志（排查卡顿 / 自动退出）
+
+程序会把运行情况和错误写进日志，出问题时把日志发出来就能定位：
+
+- **位置**：`%LOCALAPPDATA%\SnapTool\logs\SnapTool-yyyyMMdd.log`，托盘右键 →「查看运行日志」可直接打开并选中当天文件。
+- **保留策略**：按天一个文件，单文件超过 4 MB 自动续到 `-2`、`-3`，只保留最近 14 天。
+- **每条都带**：时间、级别（I/W/E/F）、本次运行了多久、线程号。对照时间轴就能看出"第几秒、在哪个线程上出的问题"。
+
+日志里会记录这些内容：
+
+| 内容 | 例子 / 用途 |
+| --- | --- |
+| 启动环境 | 版本号、exe 路径、PID、32/64 位、系统版本、CLR 版本、屏幕与 DPI、开机自启状态、OCR 运行库/模型是否齐全 |
+| 上次是否正常退出 | 启动时发现上次没走正常退出流程，会写一条 `[W] 检测到上次运行没有正常退出…` |
+| 系统崩溃记录 | 同时抄录 Windows 事件日志里最近 7 天 SnapTool 的崩溃/挂起记录（"莫名退出"最直接的证据） |
+| 操作时间轴 | Ctrl+右键弹出菜单、开始框选、框选完成（尺寸/位置）、贴图打开、OCR 开始/完成（行数与耗时）、内存回收 |
+| 卡顿 | UI 线程被卡住时记 `[W] UI 线程被卡住约 xxx ms`；后台每 5 秒探活一次，超过 3 秒没响应记 `[W] UI 线程超过 3 秒无响应`，恢复后补一条 `[I] UI 线程已恢复响应` |
+| 资源占用 | 每次回收内存后记工作集、私有内存、句柄数、线程数，用来判断是不是越用越胀 |
+| 异常 | 界面线程/后台任务/进程级未处理异常，全部记完整堆栈；钩子被重装、启动失败等也在这里 |
+
+想看更细的分段耗时（OCR 加载/检测/识别各多少毫秒），把环境变量 `SNAPTOOL_LOG_DEBUG` 设为 `1` 再启动即可。
 
 ## 目录结构
 
@@ -99,7 +121,9 @@ SnapTool/
 ├─ build.ps1              一键编译脚本（自动附带模型与运行库）
 ├─ app.manifest           DPI 感知（PerMonitorV2）声明
 ├─ src/
-│  ├─ Program.cs          入口、单实例、异常日志
+│  ├─ Program.cs          入口、单实例、异常埋点
+│  ├─ Log.cs              统一运行日志（滚动、崩溃检测、事件日志抄录、UI 卡死探测）
+│  ├─ AssemblyInfo.cs     版本号（2.1.0），属性页与日志里都能看到
 │  ├─ AppShell.cs         托盘、钩子分发、截图/OCR 流程、内存回收
 │  ├─ MouseHook.cs        全局鼠标/键盘低级钩子（独立线程 + 自愈）
 │  ├─ FunctionMenuWindow.cs  Ctrl+右键 功能面板
@@ -168,6 +192,7 @@ csc /target:exe /r:System.dll /r:System.Drawing.dll /out:%TEMP%\MakeIcon.exe too
 | `System.Buffers.dll` 4.5.1 | NuGet `System.Buffers` |
 | `System.Numerics.Vectors.dll` 4.5.0 | NuGet `System.Numerics.Vectors` |
 | `System.Runtime.CompilerServices.Unsafe.dll` 4.5.3 | NuGet `System.Runtime.CompilerServices.Unsafe` |
+| `vcruntime140.dll`、`vcruntime140_1.dll`、`msvcp140.dll`（另含 `msvcp140_1.dll`、`msvcp140_2.dll`） | 系统 `C:\Windows\System32`，随程序一起分发（app-local 部署），供**没装 VC++ 运行库的电脑**使用 |
 
 `models\`（PaddleOCR PP-OCRv4 mobile，也可换成其它同结构模型）：
 
@@ -197,10 +222,25 @@ csc /target:exe /r:System.dll /r:System.Drawing.dll /out:%TEMP%\MakeIcon.exe too
 - OCR 对**中文与英文/数字紧挨着的位置**偶尔会漏掉中间的空格（识别模型本身不输出空格），
   文字不会错，只是排版上要紧一点，需要的话手动敲一个空格即可。
 - 竖排文字、艺术字、极小字号（低于屏幕 9 号字）识别率明显下降。
-## 许可证
 
-MIT，详见 [LICENSE](LICENSE)。
+## 换电脑后 OCR 用不了怎么办
 
+OCR 依赖 ONNX Runtime，它的原生 dll 又依赖 VC++ 运行库，所以"自己电脑上好好的、拷到别的电脑就报错"绝大多数是下面两种情况：
+
+- **报 `'Microsoft.ML.OnnxRuntime.NativeMethods' 的类型初始值设定项引发异常`**：
+  那台电脑没装 VC++ 2015-2022 运行库。本版本已把 `vcruntime140.dll`、`vcruntime140_1.dll`、
+  `msvcp140.dll` 一起放在程序目录里，只要**整个文件夹**一起拷过去就不会再犯。
+- **报 `缺少 OCR 运行库…` / `缺少 Visual C++ 运行库…`**：
+  说明只拷了 `SnapTool.exe` 一个文件。请把 `lib\` 里的 dll 和 `models\` 里的三个模型文件
+  放到和 exe 同一个目录（安装包和压缩包默认就是这种结构）。
+
+还是不行就跑一次自检，日志会写明卡在哪一步：
+
+```powershell
+.\SnapTool.exe --ocrtest
+```
+
+想彻底避开环境问题，就给那台电脑装上 **Microsoft Visual C++ 2015-2022 Redistributable (x64)**。
 
 ## 许可证
 
