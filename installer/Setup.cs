@@ -22,7 +22,7 @@ namespace SnapToolSetup
     internal static class Program
     {
         internal const string AppName = "SnapTool";
-        internal const string AppVersion = "2.1.0";
+        internal const string AppVersion = "2.1.1";
         internal const string Publisher = "Kulangwentao";
         internal const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
         internal const string RunValueName = "SnapTool";

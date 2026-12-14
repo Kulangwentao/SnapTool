@@ -133,18 +133,22 @@ namespace SnapTool
                 ImageIO.SavePng(annotated, export);
                 Report(sb, string.Format("annotated exported: {0} ({1}x{2})", export, annotated.PixelWidth, annotated.PixelHeight));
 
-                // 5) 剪贴板
-                bool clip = ImageIO.SetClipboard(annotated);
-                Report(sb, "clipboard: " + (clip ? "OK" : "FAIL"));
-                if (clip)
+                // 5) 剪贴板（走异步写入，再回读校验）
+                ClipboardService.SetImage(annotated);
+                BitmapSource fromClip = null;
+                var clipSw = System.Diagnostics.Stopwatch.StartNew();
+                while (clipSw.ElapsedMilliseconds < 3000)
                 {
-                    try
-                    {
-                        var fromClip = Clipboard.GetImage();
-                        Report(sb, "clipboard readback: " + (fromClip == null ? "null" : fromClip.PixelWidth + "x" + fromClip.PixelHeight));
-                    }
-                    catch (Exception ex) { Report(sb, "clipboard readback error: " + ex.Message); }
+                    try { fromClip = Clipboard.GetImage(); } catch { }
+                    if (fromClip != null) break;
+                    System.Threading.Thread.Sleep(50);
+                    DrainDispatcher();
                 }
+                bool clip = fromClip != null && fromClip.PixelWidth == annotated.PixelWidth
+                            && fromClip.PixelHeight == annotated.PixelHeight;
+                Report(sb, "clipboard: " + (clip ? "OK" : "FAIL")
+                    + (fromClip == null ? "（回读为空）" : "（回读 " + fromClip.PixelWidth + "x" + fromClip.PixelHeight
+                       + "，" + clipSw.ElapsedMilliseconds + " ms）"));
 
                 // 6) 缩放 + 移动的几何一致性
                 double w1 = pin.Width, h1 = pin.Height;

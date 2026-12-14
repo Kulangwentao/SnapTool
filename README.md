@@ -111,6 +111,20 @@ lib\      → onnxruntime.dll 等 6 个运行库
 
 想看更细的分段耗时（OCR 加载/检测/识别各多少毫秒），把环境变量 `SNAPTOOL_LOG_DEBUG` 设为 `1` 再启动即可。
 
+## 版本 2.1.1 修了什么（卡顿）
+
+2.1.0 在有的机器上「截图后贴图半天才出来、拖动和双击关闭都很卡」。日志里量到的是 UI 线程卡住 2.6~3.4 秒，追下去是三个原因，现在都改掉了：
+
+| 原因 | 现象 | 改法 |
+| --- | --- | --- |
+| 剪贴板用了 WPF 的 `Clipboard.SetImage`（走 OLE，要大图所有者线程响应消息） | 单次写入阻塞 **5190 ms**，期间剪贴板还被锁住，别的程序也读不到 | 改为直接调 Win32 写 `CF_DIB` + `CF_BITMAP` + `PNG` 三种格式，**6 ms** 完成，并挪到独立后台线程 |
+| 空闲回收时调了 `EmptyWorkingSet` | 工作集被压到 **1 MB**，下一次拖动要重新从页面文件读回来，卡 2~3 秒 | 不再清工作集，只做 GC，且放到后台线程 |
+| 贴图窗口渲染开销偏大（恒定 `HighQuality` 缩放 + 拖动时逐帧重算 18px 阴影） | 拖动掉帧 | 1:1 时用 `NearestNeighbor`，缩放时才用 `Linear`；拖动期间临时摘掉阴影，松手挂回；位置没变就不动窗口 |
+
+实测（同机、600×375 选区）：贴图从 **5.3 秒 → 0.10 秒**，关闭从 284 ms → 27 ms，拖动期间无 UI 卡顿告警。
+
+顺带修了一个截图隐患：抓屏后 `BitmapSource.Create` 直接引用了 GDI+ 的像素指针，`UnlockBits` 之后那块内存不再受控，极端情况下会拿到空白图。现在先把像素复制到托管数组再建图。
+
 ## 目录结构
 
 ```
@@ -123,7 +137,7 @@ SnapTool/
 ├─ src/
 │  ├─ Program.cs          入口、单实例、异常埋点
 │  ├─ Log.cs              统一运行日志（滚动、崩溃检测、事件日志抄录、UI 卡死探测）
-│  ├─ AssemblyInfo.cs     版本号（2.1.0），属性页与日志里都能看到
+│  ├─ AssemblyInfo.cs     版本号（2.1.1），属性页与日志里都能看到
 │  ├─ AppShell.cs         托盘、钩子分发、截图/OCR 流程、内存回收
 │  ├─ MouseHook.cs        全局鼠标/键盘低级钩子（独立线程 + 自愈）
 │  ├─ FunctionMenuWindow.cs  Ctrl+右键 功能面板
@@ -133,7 +147,7 @@ SnapTool/
 │  ├─ PinCanvas.cs        画布与四种标注图形
 │  ├─ OcrEngine.cs        PaddleOCR 离线识别（DB 检测 + CTC 解码）
 │  ├─ OcrResultWindow.cs  OCR 结果文本窗口（撤销/重做/合并/标点/复制）
-│  ├─ ImageIO.cs          落盘、临时文件、剪贴板
+│  ├─ ClipboardService.cs 异步写剪贴板（Win32 DIB/BITMAP/PNG，绕开 OLE 卡顿）\r\n│  ├─ ImageIO.cs          落盘、临时文件、剪贴板（同步版仅供自检）
 │  ├─ Native.cs           Win32 封装
 │  └─ TestHarness.cs      自检（--selftest / --uitest / --ocrtest）
 ├─ installer/
@@ -245,4 +259,6 @@ OCR 依赖 ONNX Runtime，它的原生 dll 又依赖 VC++ 运行库，所以"自
 ## 许可证
 
 MIT，详见 [LICENSE](LICENSE)。
+
+
 

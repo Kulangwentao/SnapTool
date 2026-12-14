@@ -74,7 +74,7 @@ namespace SnapTool
             return path;
         }
 
-        /// <summary>复制到剪贴板。剪贴板可能被别的程序短暂占用，失败时重试几次。</summary>
+        /// <summary>复制到剪贴板（同步版，只给自检用；正常流程走 ClipboardService 的异步写入）。</summary>
         public static bool SetClipboard(BitmapSource image)
         {
             for (int i = 0; i < 5; i++)

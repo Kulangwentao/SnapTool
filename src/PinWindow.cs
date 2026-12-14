@@ -21,6 +21,22 @@ namespace SnapTool
         private readonly BitmapSource _image;
         private readonly Rect _initialRect;   // 选区在屏幕上的物理矩形（可能为空）
         private readonly PinCanvas _canvas;
+        private readonly Border _frame;
+        private static readonly DropShadowEffect _shadow = FreezeShadow();
+
+        private static DropShadowEffect FreezeShadow()
+        {
+            var e = new DropShadowEffect
+            {
+                BlurRadius = 18,
+                ShadowDepth = 3,
+                Direction = 270,
+                Opacity = 0.5,
+                Color = Colors.Black
+            };
+            try { e.Freeze(); } catch { }
+            return e;
+        }
 
         private double _zoom = 1.0;
         private double _baseScale = 1.0;  // 1 图像像素 = 多少 DIP
@@ -37,6 +53,10 @@ namespace SnapTool
         private bool _drawing;
         private DrawShape _preview;
         private Point _drawStart;
+
+        // 性能诊断用：拖动/关闭到底花了多少时间（只在 SNAPTOOL_LOG_DEBUG=1 时写日志）
+        private int _moveCount;
+        private long _moveCostMs;
 
         public PinWindow(BitmapSource image) : this(image, Rect.Empty)
         {
@@ -66,30 +86,36 @@ namespace SnapTool
                 Focusable = true,
                 SnapsToDevicePixels = true
             };
-            RenderOptions.SetBitmapScalingMode(_canvas, BitmapScalingMode.HighQuality);
+            // 缩放质量：1:1 时用 NearestNeighbor（不做任何插值，最省），放大缩小才用 Linear。
+            // 之前恒定 HighQuality（Fant 滤镜），在软件合成的分层窗口上非常费，拖动时明显掉帧。
+            RenderOptions.SetBitmapScalingMode(_canvas, BitmapScalingMode.Linear);
 
-            var frame = new Border
+            _frame = new Border
             {
                 Margin = new Thickness(ShadowPad),
                 Background = Brushes.White,
                 BorderBrush = new SolidColorBrush(Color.FromArgb(0x55, 0xFF, 0xFF, 0xFF)),
                 BorderThickness = new Thickness(Bw),
                 Child = _canvas,
-                Effect = new DropShadowEffect
-                {
-                    BlurRadius = 18,
-                    ShadowDepth = 3,
-                    Direction = 270,
-                    Opacity = 0.5,
-                    Color = Colors.Black
-                }
+                Effect = _shadow
             };
 
             var root = new Grid { Background = Brushes.Transparent };
-            root.Children.Add(frame);
+            root.Children.Add(_frame);
             Content = root;
 
             Loaded += OnLoadedHandler;
+        }
+
+        /// <summary>按当前缩放比例挑一个最省的位图缩放模式。</summary>
+        private void UpdateScalingMode()
+        {
+            double dpi = 1;
+            try { dpi = VisualTreeHelper.GetDpi(this).DpiScaleX; } catch { }
+            double ratio = _baseScale * _zoom * dpi;      // 1 个图像像素最终占几个物理像素
+            var mode = Math.Abs(ratio - 1.0) < 0.02 ? BitmapScalingMode.NearestNeighbor : BitmapScalingMode.Linear;
+            if (RenderOptions.GetBitmapScalingMode(_canvas) != mode)
+                RenderOptions.SetBitmapScalingMode(_canvas, mode);
         }
 
         private static Brush Frozen(Color c)
@@ -111,6 +137,8 @@ namespace SnapTool
 
         private void OnLoadedHandler(object sender, RoutedEventArgs e)
         {
+            var t = System.Diagnostics.Stopwatch.StartNew();
+
             double s = VisualTreeHelper.GetDpi(this).DpiScaleX;
             if (s <= 0) s = 1;
 
@@ -164,9 +192,19 @@ namespace SnapTool
             Left = Math.Round(left * s) / s;
             Top = Math.Round(top * s) / s;
 
-            // 截完立即进剪贴板
-            ImageIO.SetClipboard(_image);
+            // 截完立即进剪贴板：异步写，别让剪贴板把界面顶住
+            long beforeClip = t.ElapsedMilliseconds;
+            ClipboardService.SetImage(_image);
+            long clipMs = t.ElapsedMilliseconds - beforeClip;
+
             _canvas.InvalidateVisual();
+            Log.Debug(string.Format("贴图初始化: 总 {0} ms（文末 ApplySize 之前 {1} ms、投递剪贴板 {2} ms），DPI 缩放 {3}",
+                t.ElapsedMilliseconds, beforeClip, clipMs, s));
+            Log.Debug(string.Format("贴图诊断: canvas={0:0.##}x{1:0.##} 窗口={2:0.##}x{3:0.##} 图像={4} 格式={5} 画布图像={6}",
+                _canvas.ActualWidth, _canvas.ActualHeight, ActualWidth, ActualHeight,
+                _image != null ? _image.PixelWidth + "x" + _image.PixelHeight : "null",
+                _image != null ? _image.Format.ToString() : "-",
+                _canvas.Image != null ? "有" : "空"));
         }
 
         private void ApplySize()
@@ -177,6 +215,7 @@ namespace SnapTool
             _canvas.Height = ch;
             Width = cw + ShadowPad * 2 + Bw * 2;
             Height = ch + ShadowPad * 2 + Bw * 2;
+            if (_canvas.IsLoaded) UpdateScalingMode();
         }
 
         private double ContentOffset { get { return ShadowPad + Bw; } }
@@ -209,6 +248,9 @@ namespace SnapTool
                 _moveStart = Native.CursorPos();
                 _moveStartLeft = Left;
                 _moveStartTop = Top;
+                // 拖动期间先摘掉阴影：分层窗口 + 模糊效果每帧都要重算，是卡顿的主要来源，
+                // 松手后再挂回来（静止时观感不变）
+                if (_frame != null) _frame.Effect = null;
                 CaptureMouse();
                 e.Handled = true;
                 return;
@@ -229,10 +271,20 @@ namespace SnapTool
 
             if (_moving)
             {
+                var t = System.Diagnostics.Stopwatch.StartNew();
                 var c = Native.CursorPos();
                 double s = _baseScaleX > 0 ? _baseScaleX : 1;
-                Left = _moveStartLeft + (c.X - _moveStart.X) / s;
-                Top = _moveStartTop + (c.Y - _moveStart.Y) / s;
+                double newLeft = _moveStartLeft + (c.X - _moveStart.X) / s;
+                double newTop = _moveStartTop + (c.Y - _moveStart.Y) / s;
+
+                // 鼠标事件比屏幕刷新快得多，位置没实质变化就别动窗口，省掉大量无效重绘
+                if (Math.Abs(newLeft - Left) >= 0.5 / s || Math.Abs(newTop - Top) >= 0.5 / s)
+                {
+                    Left = newLeft;
+                    Top = newTop;
+                }
+                _moveCount++;
+                _moveCostMs += t.ElapsedMilliseconds;
                 e.Handled = true;
                 return;
             }
@@ -264,6 +316,11 @@ namespace SnapTool
             {
                 _moving = false;
                 ReleaseMouseCapture();
+                if (_frame != null) _frame.Effect = _shadow;      // 阴影挂回来
+                Log.Debug(string.Format("贴图拖动结束：{0} 次移动事件，窗口定位累计 {1} ms",
+                    _moveCount, _moveCostMs));
+                _moveCount = 0;
+                _moveCostMs = 0;
                 e.Handled = true;
                 return;
             }
@@ -422,8 +479,14 @@ namespace SnapTool
 
         private void CloseAndCopy()
         {
-            ImageIO.SetClipboard(RenderAnnotated());
+            var t = System.Diagnostics.Stopwatch.StartNew();
+            var img = RenderAnnotated();
+            long renderMs = t.ElapsedMilliseconds;
+            ClipboardService.SetImage(img);
+            long clipMs = t.ElapsedMilliseconds - renderMs;
             Close();
+            Log.Debug(string.Format("贴图关闭：合成标注 {0} ms、投递剪贴板 {1} ms、Close {2} ms",
+                renderMs, clipMs, t.ElapsedMilliseconds - renderMs - clipMs));
         }
 
         private void StartFileDrag()
@@ -505,7 +568,7 @@ namespace SnapTool
             cm.Items.Add(new Separator());
 
             var copy = new MenuItem { Header = "复制到剪贴板" };
-            copy.Click += (s, e) => ImageIO.SetClipboard(RenderAnnotated());
+            copy.Click += (s, e) => ClipboardService.SetImage(RenderAnnotated());
             cm.Items.Add(copy);
 
             var save = new MenuItem { Header = "另存为…" };

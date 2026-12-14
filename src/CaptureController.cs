@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
@@ -190,8 +191,15 @@ namespace SnapTool
             BitmapData data = bmp.LockBits(rect, ImageLockMode.ReadOnly, System.Drawing.Imaging.PixelFormat.Format32bppRgb);
             try
             {
+                // 注意：BitmapSource.Create 传 Scan0 只是"引用"那块内存，不会拷贝。
+                // 一旦 UnlockBits / 原 Bitmap 被回收，引用就会变成空白或乱码，
+                // 所以这里必须先复制到托管数组，再拿数组建 BitmapSource。
+                int bytes = data.Stride * bmp.Height;
+                var buffer = new byte[bytes];
+                Marshal.Copy(data.Scan0, buffer, 0, bytes);
+
                 var src = BitmapSource.Create(bmp.Width, bmp.Height, 96, 96, PixelFormats.Bgr32, null,
-                    data.Scan0, data.Stride * bmp.Height, data.Stride);
+                    buffer, data.Stride);
                 src.Freeze();
                 return src;
             }

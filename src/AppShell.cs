@@ -314,11 +314,21 @@ namespace SnapTool
 
             try
             {
+                var sw = Stopwatch.StartNew();
                 var pin = new PinWindow(image, screenRect);
+                long ctorMs = sw.ElapsedMilliseconds;
+
+                sw.Restart();
                 pin.Closed += (s, e) => MemoryTrim.Schedule();
                 pin.Show();
+                long showMs = sw.ElapsedMilliseconds;
+
+                sw.Restart();
                 pin.Activate();
-                Log.Info("贴图窗口已打开");
+                long actMs = sw.ElapsedMilliseconds;
+
+                Log.Info(string.Format("贴图窗口已打开（构造 {0} ms / Show {1} ms / Activate {2} ms）",
+                    ctorMs, showMs, actMs));
             }
             catch (Exception ex)
             {
@@ -407,6 +417,8 @@ namespace SnapTool
         public void Dispose()
         {
             _disposed = true;
+            // 退出前给异步剪贴板一点时间，避免"复制完立刻退出"丢图
+            try { ClipboardService.Flush(1500); } catch { }
             if (_hook != null)
             {
                 _hook.Dispose();
@@ -431,15 +443,16 @@ namespace SnapTool
     }
 
     /// <summary>
-    /// 空闲时回收一次内存。WPF 加载后工作集会涨到 100MB 以上，
-    /// 关窗后主动 GC + 清空工作集，可以把常驻占用压回几十兆。
+    /// 空闲时回收一次内存。
+    ///
+    /// 注意：这里**不再调用 EmptyWorkingSet**。之前那一版会把工作集强行压到 1 MB，
+    /// 表面上"内存很小"，但用户下一次拖动贴图 / 打开窗口时，上百万个页面要重新从
+    /// 页面文件读回来，界面就会卡 2~3 秒——正是"截图后拖动很卡"的直接原因。
+    /// 现在只做 GC，且放到后台线程，不占 UI 线程。
     /// </summary>
     internal static class MemoryTrim
     {
         private static DispatcherTimer _timer;
-
-        [System.Runtime.InteropServices.DllImport("psapi.dll")]
-        private static extern bool EmptyWorkingSet(IntPtr hProcess);
 
         /// <summary>延迟若干秒再回收，避免用户连续操作时反复触发。</summary>
         public static void Schedule(int delayMs = 2500)
@@ -456,19 +469,21 @@ namespace SnapTool
 
         private static void Trim()
         {
-            try
+            // GC 放到后台线程：UI 线程上一秒都不停
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
             {
-                GC.Collect();
-                GC.WaitForPendingFinalizers();
-                GC.Collect();
-                using (var p = Process.GetCurrentProcess())
-                    EmptyWorkingSet(p.Handle);
-                Log.Resource("内存回收后");
-            }
-            catch (Exception ex)
-            {
-                Log.Debug("内存回收失败: " + ex.Message);
-            }
+                try
+                {
+                    GC.Collect();
+                    GC.WaitForPendingFinalizers();
+                    GC.Collect();
+                    Log.Resource("内存回收后");
+                }
+                catch (Exception ex)
+                {
+                    Log.Debug("内存回收失败: " + ex.Message);
+                }
+            });
         }
     }
 
